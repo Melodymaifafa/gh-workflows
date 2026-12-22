@@ -35,7 +35,7 @@ on:
           Model for the Claude fallback review (`--model`). Pinned so the review never
           silently runs on the account default. Only explicit Opus-or-above selectors pass.
         type: string
-        default: claude-opus-5-5
+        default: claude-opus-5-6
       claude_effort:
         description: Reasoning effort for the Claude fallback review (`--effort`), low | medium | high | xhigh | max.
         type: string
@@ -956,7 +956,7 @@ jobs:
           case "$CLAUDE_MODEL" in
             opus|opus\[1m\]|fable|fable\[1m\]|claude-opus-*|claude-fable-*|claude-mythos-*) ;;
             '')
-              echo "::error::claude_model is empty; pass an Opus-tier model id such as claude-opus-5-5"
+              echo "::error::claude_model is empty; pass an Opus-tier model id such as claude-opus-5-6"
               exit 1
               ;;
             *)
@@ -972,6 +972,42 @@ jobs:
               ;;
           esac
 
+      - name: Install pinned Claude Code for review
+        id: claude_cli
+        run: |
+          set -euo pipefail
+          # 下载官方固定版本的原生 CLI，不运行被审仓库的安装脚本。
+          # 保持现有 action/SDK pin、工具白名单和令牌隔离不变。
+          version=2.1.354
+          case "$(uname -m)" in
+            x86_64)
+              arch=x64
+              sha512='+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ=='
+              ;;
+            aarch64|arm64)
+              arch=arm64
+              sha512='7NuhmtpsLy/A4SAg7MU1StPMSjnu20Ax1tB3Y22a1rinZR9bh2xl58eqotU8hltbcrQfrhvHkeUa0tfPl0TL4A=='
+              ;;
+            *) echo "::error::Unsupported Claude Code runner architecture"; exit 1 ;;
+          esac
+          dir="$(mktemp -d "$RUNNER_TEMP/claude-code.XXXXXXXX")"
+          url="https://registry.npmjs.org/@anthropic-ai/claude-code-linux-${arch}/-/claude-code-linux-${arch}-${version}.tgz"
+          /usr/bin/curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$dir/cli.tgz"
+          actual="$(/usr/bin/openssl dgst -sha512 -binary "$dir/cli.tgz" | /usr/bin/openssl base64 -A)"
+          if [ "$actual" != "$sha512" ]; then
+            echo "::error::Claude Code package integrity mismatch"
+            exit 1
+          fi
+          /usr/bin/tar -xzf "$dir/cli.tgz" -C "$dir" --no-same-owner --no-same-permissions package/claude
+          rm "$dir/cli.tgz"
+          chmod 700 "$dir/package/claude"
+          reported="$(cd "$dir" && "$dir/package/claude" --version)"
+          case "$reported" in
+            "$version"|"$version ("*) ;;
+            *) echo "::error::Claude Code version mismatch"; exit 1 ;;
+          esac
+          echo "executable=$dir/package/claude" >> "$GITHUB_OUTPUT"
+
       - name: Claude review
         id: review
         continue-on-error: true
@@ -980,6 +1016,7 @@ jobs:
         # 的 @v1 当天解析到的提交；修复员和 round-cap-judge 现在都钉这一个（tests/round-cap-judge.bats 盯着几处一致）。
         uses: anthropics/claude-code-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea # v1.0.241
         with:
+          path_to_claude_code_executable: ${{ steps.claude_cli.outputs.executable }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # 只读的 GITHUB_TOKEN：action 不再换 App token，Claude 也发不了任何东西。
           github_token: ${{ github.token }}
@@ -1515,7 +1552,7 @@ jobs:
           case "$CLAUDE_MODEL" in
             opus|opus\[1m\]|fable|fable\[1m\]|claude-opus-*|claude-fable-*|claude-mythos-*) ;;
             '')
-              echo "::error::claude_model is empty; pass an Opus-tier model id such as claude-opus-5-5"
+              echo "::error::claude_model is empty; pass an Opus-tier model id such as claude-opus-5-6"
               exit 1
               ;;
             *)
@@ -1531,6 +1568,43 @@ jobs:
               ;;
           esac
 
+      - name: Install pinned Claude Code for conflict resolution
+        id: claude_cli
+        if: steps.merge.outputs.conflicted != ''
+        run: |
+          set -euo pipefail
+          # 下载官方固定版本的原生 CLI，不运行被审仓库的安装脚本。
+          # 保持现有 action/SDK pin、工具白名单和令牌隔离不变。
+          version=2.1.354
+          case "$(uname -m)" in
+            x86_64)
+              arch=x64
+              sha512='+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ=='
+              ;;
+            aarch64|arm64)
+              arch=arm64
+              sha512='7NuhmtpsLy/A4SAg7MU1StPMSjnu20Ax1tB3Y22a1rinZR9bh2xl58eqotU8hltbcrQfrhvHkeUa0tfPl0TL4A=='
+              ;;
+            *) echo "::error::Unsupported Claude Code runner architecture"; exit 1 ;;
+          esac
+          dir="$(mktemp -d "$RUNNER_TEMP/claude-code.XXXXXXXX")"
+          url="https://registry.npmjs.org/@anthropic-ai/claude-code-linux-${arch}/-/claude-code-linux-${arch}-${version}.tgz"
+          /usr/bin/curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$dir/cli.tgz"
+          actual="$(/usr/bin/openssl dgst -sha512 -binary "$dir/cli.tgz" | /usr/bin/openssl base64 -A)"
+          if [ "$actual" != "$sha512" ]; then
+            echo "::error::Claude Code package integrity mismatch"
+            exit 1
+          fi
+          /usr/bin/tar -xzf "$dir/cli.tgz" -C "$dir" --no-same-owner --no-same-permissions package/claude
+          rm "$dir/cli.tgz"
+          chmod 700 "$dir/package/claude"
+          reported="$(cd "$dir" && "$dir/package/claude" --version)"
+          case "$reported" in
+            "$version"|"$version ("*) ;;
+            *) echo "::error::Claude Code version mismatch"; exit 1 ;;
+          esac
+          echo "executable=$dir/package/claude" >> "$GITHUB_OUTPUT"
+
       - name: Claude resolves the conflicts
         id: resolve
         if: steps.merge.outputs.conflicted != ''
@@ -1538,6 +1612,7 @@ jobs:
         # 跟 claude-review 钉同一个提交（tests/claude-verdict.bats 盯着）。
         uses: anthropics/claude-code-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea # v1.0.241
         with:
+          path_to_claude_code_executable: ${{ steps.claude_cli.outputs.executable }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # 只读的 GITHUB_TOKEN：action 不再换 App token，Claude 也发不了任何东西。
           github_token: ${{ github.token }}
