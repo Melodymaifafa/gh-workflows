@@ -2302,7 +2302,7 @@ jobs:
           esac
           dir="$(mktemp -d "$RUNNER_TEMP/claude-code.XXXXXXXX")"
           url="https://registry.npmjs.org/@anthropic-ai/claude-code-linux-${arch}/-/claude-code-linux-${arch}-${version}.tgz"
-          /usr/bin/curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$dir/cli.tgz"
+          /usr/bin/curl -q --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$dir/cli.tgz"
           actual="$(/usr/bin/openssl dgst -sha512 -binary "$dir/cli.tgz" | /usr/bin/openssl base64 -A)"
           if [ "$actual" != "$sha512" ]; then
             echo "::error::Claude Code package integrity mismatch"
@@ -4387,7 +4387,7 @@ jobs:
           esac
           dir="$(mktemp -d "$RUNNER_TEMP/claude-code.XXXXXXXX")"
           url="https://registry.npmjs.org/@anthropic-ai/claude-code-linux-${arch}/-/claude-code-linux-${arch}-${version}.tgz"
-          /usr/bin/curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$dir/cli.tgz"
+          /usr/bin/curl -q --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$dir/cli.tgz"
           actual="$(/usr/bin/openssl dgst -sha512 -binary "$dir/cli.tgz" | /usr/bin/openssl base64 -A)"
           if [ "$actual" != "$sha512" ]; then
             echo "::error::Claude Code package integrity mismatch"
