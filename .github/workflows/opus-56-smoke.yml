@@ -1,14 +1,15 @@
 # Temporary branch-only pre-release smoke test. Do not merge this file.
 name: Opus 5.6 compatibility smoke
 on:
-  push:
-    branches: [codex/opus-5-6-default]
+  pull_request:
+    types: [synchronize]
+    branches: [develop]
     paths: ['.github/workflows/opus-56-smoke.yml']
 permissions:
   contents: read
 jobs:
   smoke:
-    if: github.repository == 'Melodymaifafa/gh-workflows'
+    if: github.repository == 'Melodymaifafa/gh-workflows' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'codex/opus-5-6-default'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
