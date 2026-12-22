@@ -1,0 +1,77 @@
+# Temporary branch-only pre-release smoke test. Do not merge this file.
+name: Opus 5.6 compatibility smoke
+on:
+  push:
+    branches: [codex/opus-5-6-default]
+    paths: ['.github/workflows/opus-56-smoke.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.repository == 'Melodymaifafa/gh-workflows'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: a5923c0dbc8228078317b8ee1dad73a7b7684ac4
+          persist-credentials: false
+      - name: Install pinned Claude Code for review
+        id: claude_cli
+        run: |
+          set -euo pipefail
+          # 下载官方固定版本的原生 CLI，不运行被审仓库的安装脚本。
+          # 保持现有 action/SDK pin、工具白名单和令牌隔离不变。
+          version=2.1.354
+          case "$(uname -m)" in
+            x86_64)
+              arch=x64
+              sha512='+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ=='
+              ;;
+            aarch64|arm64)
+              arch=arm64
+              sha512='7NuhmtpsLy/A4SAg7MU1StPMSjnu20Ax1tB3Y22a1rinZR9bh2xl58eqotU8hltbcrQfrhvHkeUa0tfPl0TL4A=='
+              ;;
+            *) echo "::error::Unsupported Claude Code runner architecture"; exit 1 ;;
+          esac
+          dir="$(mktemp -d "$RUNNER_TEMP/claude-code.XXXXXXXX")"
+          url="https://registry.npmjs.org/@anthropic-ai/claude-code-linux-${arch}/-/claude-code-linux-${arch}-${version}.tgz"
+          /usr/bin/curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$dir/cli.tgz"
+          actual="$(/usr/bin/openssl dgst -sha512 -binary "$dir/cli.tgz" | /usr/bin/openssl base64 -A)"
+          if [ "$actual" != "$sha512" ]; then
+            echo "::error::Claude Code package integrity mismatch"
+            exit 1
+          fi
+          /usr/bin/tar -xzf "$dir/cli.tgz" -C "$dir" --no-same-owner --no-same-permissions package/claude
+          rm "$dir/cli.tgz"
+          chmod 700 "$dir/package/claude"
+          reported="$(cd "$dir" && "$dir/package/claude" --version)"
+          case "$reported" in
+            "$version"|"$version ("*) ;;
+            *) echo "::error::Claude Code version mismatch"; exit 1 ;;
+          esac
+          echo "executable=$dir/package/claude" >> "$GITHUB_OUTPUT"
+
+      - name: Minimal model request through existing pinned action
+        id: smoke
+        uses: anthropics/claude-code-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea
+        with:
+          path_to_claude_code_executable: ${{ steps.claude_cli.outputs.executable }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          show_full_output: false
+          settings: '{"disableAllHooks":true}'
+          prompt: 'This is an isolated compatibility check. Return the JSON object with ok=true. Do not use tools or inspect files.'
+          claude_args: >-
+            --model claude-opus-5-6 --effort xhigh
+            --tools "" --strict-mcp-config --setting-sources user --max-turns 2
+            --json-schema '{"type":"object","additionalProperties":false,"required":["ok"],"properties":{"ok":{"type":"boolean"}}}'
+      - name: Verify actual resolved model and result without logging transcript
+        env:
+          RECORD: ${{ steps.smoke.outputs.execution_file }}
+          RESULT: ${{ steps.smoke.outputs.structured_output }}
+        run: |
+          set -euo pipefail
+          jq -e 'any(.[]; .type == "system" and .subtype == "init" and .model == "claude-opus-5-6")' "$RECORD" >/dev/null
+          jq -e '.ok == true' <<<"$RESULT" >/dev/null
+          echo "Pinned action returned valid structured output on claude-opus-5-6."
