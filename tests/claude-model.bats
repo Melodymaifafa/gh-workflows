@@ -34,7 +34,7 @@ setup() {
 
 @test "workflow: the Claude fixer defaults to an Opus-tier model at xhigh effort" {
   model="$(input_default "$WF" claude_model)"
-  assert_contains "$model" opus
+  assert_equal "$model" claude-opus-5-6
   refute_contains "$model" sonnet
   refute_contains "$model" haiku
   assert_equal "$(input_default "$WF" claude_effort)" xhigh
@@ -45,7 +45,7 @@ setup() {
 
 @test "workflow: the Claude fallback reviewer pins the same Opus-tier default" {
   model="$(input_default "$MERGE_WF" claude_model)"
-  assert_contains "$model" opus
+  assert_equal "$model" claude-opus-5-6
   refute_contains "$model" sonnet
   refute_contains "$model" haiku
   assert_equal "$(input_default "$MERGE_WF" claude_effort)" xhigh
@@ -212,4 +212,18 @@ judge_guard_block() {
   review_at="$(awk '/- name: Claude review$/{print NR; exit}' <<<"$job")"
   [ -n "$guard_at" ] && [ -n "$review_at" ] || { echo 'guard or review step missing' >&2; return 1; }
   [ "$guard_at" -lt "$review_at" ] || { echo "guard at $guard_at is after review at $review_at" >&2; return 1; }
+}
+
+@test "workflow: all Claude action calls use the same verified compatible executable" {
+  install="$(extract_run_block "$REPO_ROOT/$WF" 'Install pinned Claude Code for fixer')"
+  [ -n "$install" ]
+  assert_contains "$install" '2.1.354'
+  assert_contains "$install" 'sha512'
+  assert_contains "$install" '--version'
+  assert_equal "$(extract_run_block "$REPO_ROOT/$WF" 'Install pinned Claude Code for judge')" "$install"
+  assert_equal "$(extract_run_block "$REPO_ROOT/$MERGE_WF" 'Install pinned Claude Code for review')" "$install"
+  assert_equal "$(extract_run_block "$REPO_ROOT/$MERGE_WF" 'Install pinned Claude Code for conflict resolution')" "$install"
+  for wf in "$WF" "$MERGE_WF"; do
+    assert_equal "$(grep -Fc 'path_to_claude_code_executable: ${{ steps.claude_cli.outputs.executable }}' "$REPO_ROOT/$wf")" 2
+  done
 }

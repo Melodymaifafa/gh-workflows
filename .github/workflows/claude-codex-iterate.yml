@@ -37,7 +37,7 @@ on:
           anyone noticing. Only explicit Opus-or-above selectors pass: opus, fable,
           claude-opus-*, claude-fable-*, claude-mythos-*.
         type: string
-        default: claude-opus-5-5
+        default: claude-opus-5-6
       claude_effort:
         description: >-
           Reasoning effort for the Claude fixer (`--effort`): low | medium | high | xhigh | max.
@@ -2222,7 +2222,7 @@ jobs:
           case "$CLAUDE_MODEL" in
             opus|opus\[1m\]|fable|fable\[1m\]|claude-opus-*|claude-fable-*|claude-mythos-*) ;;
             '')
-              echo "::error::claude_model is empty; pass an Opus-tier model id such as claude-opus-5-5"
+              echo "::error::claude_model is empty; pass an Opus-tier model id such as claude-opus-5-6"
               exit 1
               ;;
             *)
@@ -2281,6 +2281,43 @@ jobs:
       # 工作目录里的 .mcp.json 一律不加载。
       # settings 照抄代审（codex-approved-merge.yml 的 Claude review）。
       # 版本跟代审、round-cap-judge 钉同一个提交（tests/round-cap-judge.bats 盯着几处一致）。
+      - name: Install pinned Claude Code for fixer
+        id: claude_cli
+        if: steps.gate.outputs.run == 'true' && steps.select.outputs.first == 'claude'
+        run: |
+          set -euo pipefail
+          # 下载官方固定版本的原生 CLI，不运行被审仓库的安装脚本。
+          # 保持现有 action/SDK pin、工具白名单和令牌隔离不变。
+          version=2.1.354
+          case "$(uname -m)" in
+            x86_64)
+              arch=x64
+              sha512='+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ=='
+              ;;
+            aarch64|arm64)
+              arch=arm64
+              sha512='7NuhmtpsLy/A4SAg7MU1StPMSjnu20Ax1tB3Y22a1rinZR9bh2xl58eqotU8hltbcrQfrhvHkeUa0tfPl0TL4A=='
+              ;;
+            *) echo "::error::Unsupported Claude Code runner architecture"; exit 1 ;;
+          esac
+          dir="$(mktemp -d "$RUNNER_TEMP/claude-code.XXXXXXXX")"
+          url="https://registry.npmjs.org/@anthropic-ai/claude-code-linux-${arch}/-/claude-code-linux-${arch}-${version}.tgz"
+          /usr/bin/curl -q --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$dir/cli.tgz"
+          actual="$(/usr/bin/openssl dgst -sha512 -binary "$dir/cli.tgz" | /usr/bin/openssl base64 -A)"
+          if [ "$actual" != "$sha512" ]; then
+            echo "::error::Claude Code package integrity mismatch"
+            exit 1
+          fi
+          /usr/bin/tar -xzf "$dir/cli.tgz" -C "$dir" --no-same-owner --no-same-permissions package/claude
+          rm "$dir/cli.tgz"
+          chmod 700 "$dir/package/claude"
+          reported="$(cd "$dir" && "$dir/package/claude" --version)"
+          case "$reported" in
+            "$version"|"$version ("*) ;;
+            *) echo "::error::Claude Code version mismatch"; exit 1 ;;
+          esac
+          echo "executable=$dir/package/claude" >> "$GITHUB_OUTPUT"
+
       - uses: anthropics/claude-code-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea # v1.0.241
         id: fix
         # gate 说这轮不修，或 review_fixer=codex 指定跳过 Claude，都不跑。
@@ -2289,6 +2326,7 @@ jobs:
         # 失败还是业务失败，再决定换 Codex 上还是把 job 打红。
         continue-on-error: true
         with:
+          path_to_claude_code_executable: ${{ steps.claude_cli.outputs.executable }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # job 自己的 GITHUB_TOKEN：action 不再用 OIDC 换 App token（不要 OIDC、不做工作流校验、
           # 也不吊销），所以本工作流不要 id-token: write。写权限在工作流顶层的 permissions: 里。
@@ -4313,7 +4351,7 @@ jobs:
           case "$CLAUDE_MODEL" in
             opus|opus\[1m\]|fable|fable\[1m\]|claude-opus-*|claude-fable-*|claude-mythos-*) ;;
             '')
-              echo "::error::claude_model is empty; pass an Opus-tier model id such as claude-opus-5-5"
+              echo "::error::claude_model is empty; pass an Opus-tier model id such as claude-opus-5-6"
               exit 1
               ;;
             *)
@@ -4329,11 +4367,48 @@ jobs:
               ;;
           esac
 
+      - name: Install pinned Claude Code for judge
+        id: claude_cli
+        run: |
+          set -euo pipefail
+          # 下载官方固定版本的原生 CLI，不运行被审仓库的安装脚本。
+          # 保持现有 action/SDK pin、工具白名单和令牌隔离不变。
+          version=2.1.354
+          case "$(uname -m)" in
+            x86_64)
+              arch=x64
+              sha512='+e00FMo3DM/JLED7xUdhsT7DGKgzGuCuFQ4TsRxb0OqI2YJUKj2t6T4xUln5WAm3LEb9EMXOGCgA2hiUfhMDzQ=='
+              ;;
+            aarch64|arm64)
+              arch=arm64
+              sha512='7NuhmtpsLy/A4SAg7MU1StPMSjnu20Ax1tB3Y22a1rinZR9bh2xl58eqotU8hltbcrQfrhvHkeUa0tfPl0TL4A=='
+              ;;
+            *) echo "::error::Unsupported Claude Code runner architecture"; exit 1 ;;
+          esac
+          dir="$(mktemp -d "$RUNNER_TEMP/claude-code.XXXXXXXX")"
+          url="https://registry.npmjs.org/@anthropic-ai/claude-code-linux-${arch}/-/claude-code-linux-${arch}-${version}.tgz"
+          /usr/bin/curl -q --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$dir/cli.tgz"
+          actual="$(/usr/bin/openssl dgst -sha512 -binary "$dir/cli.tgz" | /usr/bin/openssl base64 -A)"
+          if [ "$actual" != "$sha512" ]; then
+            echo "::error::Claude Code package integrity mismatch"
+            exit 1
+          fi
+          /usr/bin/tar -xzf "$dir/cli.tgz" -C "$dir" --no-same-owner --no-same-permissions package/claude
+          rm "$dir/cli.tgz"
+          chmod 700 "$dir/package/claude"
+          reported="$(cd "$dir" && "$dir/package/claude" --version)"
+          case "$reported" in
+            "$version"|"$version ("*) ;;
+            *) echo "::error::Claude Code version mismatch"; exit 1 ;;
+          esac
+          echo "executable=$dir/package/claude" >> "$GITHUB_OUTPUT"
+
       - name: Claude judges the leftover findings
         id: judge
         continue-on-error: true
         uses: anthropics/claude-code-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea # v1.0.241
         with:
+          path_to_claude_code_executable: ${{ steps.claude_cli.outputs.executable }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           # 修满轮数通常是 Codex bot 的 review 触发的，action 默认不认 bot 触发者（防循环），不放行
           # 的话主路径上 Claude 一次都不跑、每个 head 都被兜底停车（Codex 2026-10-04 的 P1）。同 fixer。
