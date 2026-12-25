@@ -7,7 +7,8 @@
 # 每个 open、非草稿、同仓库、标题不带 [no-codex-merge]/[no-claude] 的 PR，按顺序只走第一条命中的规则：
 # （agent/* 是 momo 的分支：momo 在 Mac 上自己追 Codex、自己合并，两边一起动会互相撞推送。所以 24 小时内有动静
 # （看 updated_at）的不碰；严格超过 24 小时没动静，算 momo 不再跟进，当普通 PR 走下面的规则。巡检自己留言也刷新
-# updated_at，所以这种 PR 每动一次至少隔 24 小时。iterate 和合并工作流照旧跳过 agent/*，修不了也合不了，最后落到告警叫人。）
+# updated_at，所以这种 PR 每动一次至少隔 24 小时。iterate 和合并工作流照旧跳过 agent/*，修不了也合不了，最后落到告警叫人；
+# 有冲突的直接告警 conflict-stuck，不留 conflict 标记、不等 2 小时，因为 resolve-conflict 也跳过 agent/*。）
 #   0. 没人管            → 仓库没接共享自动化、或 PR 没打向集成分支：空闲 ≥ 60 分钟时告警一次（unwatched），停。
 #   1. 有冲突            → 留一条不推手机的 conflict 标记叫醒合并工作流，由它把集成分支合进来、停；
 #                          它解不了会自己告警（conflict-stuck）；留言后空闲 ≥ 2 小时还没动静就由巡检告警。
@@ -570,8 +571,15 @@ sweep_pr() {
   #    冲突的 PR 上 pull_request 类事件都不触发，issue_comment 照样触发，所以靠留言叫。
   #    合好了 head 就变了；解不了它自己告警 conflict-stuck。留言后 2 小时还没动静，说明它没跑起来。
   if [ "$state" = dirty ]; then
-    case ",$alerts," in
+    # agent/* 的冲突 resolve-conflict 不解（留给 momo），叫它、等它都白等；到这里 momo 已经 24 小时没动它，直接叫人。
+    local head_ref ticket
+    head_ref="$(jq -r '.head.ref // ""' "$dir/pr.json")"
+    case ",$alerts,:$head_ref" in
       *,conflict-stuck,*) echo "  冲突已交给人" ;;
+      *:agent/*)
+        ticket="$(printf '%s' "${head_ref#agent/}" | tr '[:lower:]' '[:upper:]')"
+        alert_once conflict-stuck - "🤖 巡检：这个 PR 和 ${base} 有冲突，没人在解。它是 momo 的分支（票 ${ticket}）：GitHub 的自动解冲突不碰 momo 的分支，而 momo 已经 24 小时没动它。去看 ${ticket}：多半是卡在 Blocked，或 momo 的 Codex 额度用完了。要马上解，就让 Claude 把 ${base} 合进 ${head_ref} 再推上来。"
+        ;;
       *,conflict,*)
         if [ "$idle" -ge 7200 ]; then
           alert_once conflict-stuck - "🤖 巡检：这个 PR 和 ${base} 有冲突，自动解冲突 2 小时都没结果。请在本地把 ${base} 合进来、解完冲突后推上来。"
