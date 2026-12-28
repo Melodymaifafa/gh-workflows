@@ -537,7 +537,7 @@ $markers" 'src/`x`.sh' 5)" \
   for rule in '//proc/**' '//sys/**' '//etc/**' '//home/runner/work/_temp/**' '~/.claude/**' '//**/.git' '//**/.git/**'; do
     assert_contains "$job" "\"Read($rule)\""
   done
-  assert_contains "$job" '--max-turns 30'
+  assert_contains "$job" '--max-turns 80'
   assert_contains "$job" '--add-dir pr'
   # 工具按白名单给，会跑命令的一样都没有；会跑命令、会派子代理的工具另外再点名禁一次
   # （钉住的 2.1.289 里 --tools 管不住开跑后才注册的内置工具和旧工具名）。
