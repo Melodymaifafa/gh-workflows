@@ -4437,10 +4437,12 @@ jobs:
           # 用 Claude Code 2.1.300 实测，不是钉住的 action 自带的 2.1.289）。
           # 会跑命令、会派子代理的工具在 --disallowedTools 里再一个个点名禁掉（点名的那几样同修复员）：
           # 2.1.289 的 --tools 管不住开跑后才注册的内置工具，旧工具名也摸得到白名单外的工具（2.1.295 才修）。
+          # 步数超了，action 会把已经写完的结论整份丢掉（2026-12-28 LinearAgentTeam PR 97：代审用了 44 步，上限 30，
+          # 白花一次）。真正的上限是这个 job 的 timeout-minutes。
           claude_args: |
             --model ${{ inputs.claude_model }}
             --effort ${{ inputs.claude_effort }}
-            --max-turns 30
+            --max-turns 80
             --add-dir pr
             --tools "Read,Glob,Grep"
             --allowedTools "Read,Glob,Grep"
