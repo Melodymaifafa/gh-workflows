@@ -892,27 +892,51 @@ jobs:
     needs: watch-and-merge
     if: needs.watch-and-merge.outputs.fallback == 'true' && github.event.sender.type == 'User'
     concurrency:
-      group: claude-fallback-review-${{ github.event.pull_request.number || github.event.issue.number }}
-      cancel-in-progress: true
+      # 同一个提交排队、不取消：审到一半被取消，花掉的额度什么都没留下。后来的那次先看有没有结论（见 already）。
+      group: claude-fallback-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ needs.watch-and-merge.outputs.head }}
+      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: read
       issues: read
     runs-on: ${{ vars.GHWF_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    # 比 Claude 那一步的上限多 10 分钟：那一步超时了，发结论的步骤还跑得到。
+    timeout-minutes: 40
     env:
       REPO: ${{ github.repository }}
       BASE_BRANCH: ${{ inputs.base_branch }}
       PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
       HEAD_SHA: ${{ needs.watch-and-merge.outputs.head }}
     steps:
+      # 同一个提交审过一次就不再审：代码没变，再审一遍只是再花一次额度。
+      # 有意见的由巡检规则 4 接着修，没意见却没合上的由规则 4c 再叫合并检查。
+      - name: Skip a head Claude already reviewed
+        id: already
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          comments="$(gh api --paginate --slurp "repos/$REPO/issues/$PR_NUMBER/comments?per_page=100")"
+          reviews="$(gh api --paginate --slurp "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100")"
+          done="$(
+            jq -n --slurpfile c <(printf '%s' "$comments") --slurpfile r <(printf '%s' "$reviews") --arg h "$HEAD_SHA" '
+              def said($m): any((add // [])[]; .author_association == "OWNER" and ((.body // "") | contains($m)));
+              ($c[0] | said("<!-- claude-review-clean: " + $h + " -->"))
+              or ($r[0] | said("<!-- claude-review-findings: " + $h + " -->"))'
+          )"
+          echo "done=$done" >>"$GITHUB_OUTPUT"
+          [ "$done" != true ] || echo "::notice::Claude already reviewed $HEAD_SHA; not reviewing it again"
+
       # 根目录是 base 分支（受信任），PR 代码只放在 pr/ 里给 Claude 读。
       - uses: actions/checkout@v5
+        if: steps.already.outputs.done != 'true'
         with:
           ref: ${{ inputs.base_branch }}
           persist-credentials: false
 
       - uses: actions/checkout@v5
+        if: steps.already.outputs.done != 'true'
         with:
           ref: ${{ needs.watch-and-merge.outputs.head }}
           path: pr
@@ -920,6 +944,7 @@ jobs:
           persist-credentials: false
 
       - name: Prepare review files
+        if: steps.already.outputs.done != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -947,6 +972,7 @@ jobs:
       # 就等于用低一档的模型放行自动合并。拼错直接红，不让 action 带着错值启动；
       # 这一步红了，Post Claude verdict 照 review-failed 告警，不会静默。
       - name: Check the review model and effort
+        if: steps.already.outputs.done != 'true'
         env:
           CLAUDE_MODEL: ${{ inputs.claude_model }}
           CLAUDE_EFFORT: ${{ inputs.claude_effort }}
@@ -974,6 +1000,7 @@ jobs:
 
       - name: Install pinned Claude Code for review
         id: claude_cli
+        if: steps.already.outputs.done != 'true'
         run: |
           set -euo pipefail
           # 下载官方固定版本的原生 CLI，不运行被审仓库的安装脚本。
@@ -1010,7 +1037,9 @@ jobs:
 
       - name: Claude review
         id: review
+        if: steps.already.outputs.done != 'true'
         continue-on-error: true
+        timeout-minutes: 30
         # 钉的版本必须认得默认模型：v1.0.229 自带的 Claude Code 2.1.276 调 claude-opus-5-5 时请求一发出去
         # 就报错（0.4 秒、零花费，2026-10-04 round-cap-judge 演练实测），代审从没真正跑成过。选的是修复员
         # 的 @v1 当天解析到的提交；修复员和 round-cap-judge 现在都钉这一个（tests/round-cap-judge.bats 盯着几处一致）。
@@ -1043,12 +1072,11 @@ jobs:
           # 用 Claude Code 2.1.300 实测，不是钉住的 action 自带的 2.1.289）。
           # 会跑命令、会派子代理的工具在 --disallowedTools 里再一个个点名禁掉（点名的那几样同修复员）：
           # 2.1.289 的 --tools 管不住开跑后才注册的内置工具，旧工具名也摸得到白名单外的工具（2.1.295 才修）。
-          # 步数超了，action 会把已经写完的结论整份丢掉（2026-12-28 LinearAgentTeam PR 97：代审用了 44 步，上限 30，
-          # 白花一次）。真正的上限是这个 job 的 timeout-minutes。
+          # 不设 --max-turns：步数超了，action 会把已经写完的结论整份丢掉（2026-12-28 LinearAgentTeam PR 97：
+          # 代审用了 44 步，上限 30，白花一次）。上限是这一步的 timeout-minutes。
           claude_args: |
             --model ${{ inputs.claude_model }}
             --effort ${{ inputs.claude_effort }}
-            --max-turns 80
             --add-dir pr
             --tools "Read,Glob,Grep"
             --allowedTools "Read,Glob,Grep"
@@ -1073,7 +1101,7 @@ jobs:
             title、detail 和 summary_zh 用简体中文、大白话：说清原来会出什么问题、怎么改。
 
       - name: Post Claude verdict
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.already.outputs.done != 'true' }}
         env:
           # 整个 job 里只有这一步拿得到主人的 PAT。
           GH_TOKEN: ${{ secrets.CODEX_TRIGGER_TOKEN }}
@@ -1174,28 +1202,6 @@ jobs:
             exit 0
           fi
 
-          # 发之前重查：head 没变，Codex 也没在这个 head 上出过 review。
-          # 否则这次结果作废，什么都不发。
-          live_head="$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .head.sha)"
-          if [ "$live_head" != "$HEAD_SHA" ]; then
-            echo "::notice::PR head moved to $live_head; dropping the Claude result"
-            exit 0
-          fi
-          codex_on_head="$(
-            gh api --paginate --slurp \
-              "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100" |
-              jq -r --arg head "$HEAD_SHA" '
-                (add // [])
-                | any(.[];
-                    .user.login == "chatgpt-codex-connector[bot]" and
-                    .commit_id == $head)
-              '
-          )"
-          if [ "$codex_on_head" = true ]; then
-            echo "::notice::Codex already reviewed $HEAD_SHA; dropping the Claude result"
-            exit 0
-          fi
-
           # 只有 step 成功、输出是合法 JSON、且「有 P0/P1」和 verdict 对得上，
           # 才算审过。只有 P2 算 clean，P2 作为可选建议保留。
           valid='
@@ -1213,9 +1219,58 @@ jobs:
             and ((.verdict == "findings") ==
                   any(.findings[]; .severity == "P0" or .severity == "P1"))
           '
+          reviewed=false
           if [ "$OUTCOME" = success ] &&
             jq -e "$valid" <<<"${STRUCTURED_OUTPUT:-}" >/dev/null 2>&1
           then
+            reviewed=true
+          fi
+
+          # 发之前重查。审的时候 head 换了、或者 Codex 也审了这个 head：「没问题」和「没审成」都作废，
+          # 不发；P0 / P1 照发，绑在审的那个提交上 —— 新 head 的审查不一定再报同一条，丢了就白审了。
+          # iterate 收到旧 head 的意见会记成 carried-findings，下一轮修复带上，关掉之前不自动合并。
+          live="$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '(.state // "open") + " " + .head.sha')"
+          if [ "${live%% *}" = closed ]; then
+            echo "::notice::The PR is closed; dropping the Claude result"
+            exit 0
+          fi
+          superseded=''
+          if [ "${live#* }" != "$HEAD_SHA" ]; then
+            superseded="PR head moved to ${live#* }"
+          elif [ "$(
+            gh api --paginate --slurp \
+              "repos/$REPO/pulls/$PR_NUMBER/reviews?per_page=100" |
+              jq -r --arg head "$HEAD_SHA" '
+                (add // [])
+                | any(.[];
+                    .user.login == "chatgpt-codex-connector[bot]" and
+                    .commit_id == $head)
+              '
+          )" = true ]; then
+            superseded="Codex already reviewed $HEAD_SHA"
+          fi
+          if [ -n "$superseded" ] &&
+            ! { [ "$reviewed" = true ] && [ "$(jq -r .verdict <<<"$STRUCTURED_OUTPUT")" = findings ]; }
+          then
+            echo "::notice::$superseded; dropping the Claude result"
+            exit 0
+          fi
+
+          # 审完的结果发不出去就等于白审：GitHub 一时出错就再发，共 3 次。还不行，正文留在运行摘要里，
+          # 按 review-failed 告警，巡检会再交给 Claude 一次。
+          post() {
+            local n
+            for n in 1 2 3; do
+              gh api "$1" --input - <<<"$2" >/dev/null && return 0
+              [ "$n" = 3 ] || sleep 20
+            done
+            jq -r .body <<<"$2" >>"$GITHUB_STEP_SUMMARY"
+            alert_once "$HEAD_SHA" review-failed \
+              "Claude 审完了，但结果 3 次都没发到 PR 上，正文在这次运行的摘要里；巡检稍后会自动重试。"
+            return 1
+          }
+
+          if [ "$reviewed" = true ]; then
             # 清洗 Claude 写的每一段文字（defang）：先删控制字符和格式字符（NUL、回车、零宽、双向控制、
             # 软连字符这一类，制表符和换行留着），再去掉 HTML 注释符号（防伪造标记）、打码令牌、拆开
             # 标记关键字、@ 后插零宽空格（防 @ 人和 @codex），最后限长。defang 之后不再删任何字符：以前
@@ -1250,9 +1305,10 @@ jobs:
               )"
               # 发之前最后一道（见 only_own_markers）：只许有末尾那一个标记，不发就红着停下。
               only_own_markers 1 'the Claude findings review' "$body" || exit 1
-              jq -n --arg head "$HEAD_SHA" --arg body "$body" \
-                '{commit_id: $head, event: "COMMENT", body: $body}' |
-                gh api "repos/$REPO/pulls/$PR_NUMBER/reviews" --input - >/dev/null
+              post "repos/$REPO/pulls/$PR_NUMBER/reviews" "$(
+                jq -n --arg head "$HEAD_SHA" --arg body "$body" \
+                  '{commit_id: $head, event: "COMMENT", body: $body}'
+              )" || exit 1
               echo "::notice::Posted Claude findings for $HEAD_SHA"
             else
               body="$(
@@ -1266,7 +1322,7 @@ jobs:
                 ' <<<"$STRUCTURED_OUTPUT"
               )"
               only_own_markers 1 'the Claude clean result' "$body" || exit 1
-              gh api "repos/$REPO/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null
+              post "repos/$REPO/issues/$PR_NUMBER/comments" "$(jq -n --arg body "$body" '{body: $body}')" || exit 1
               echo "::notice::Posted Claude clean result for $HEAD_SHA"
             fi
             exit 0
@@ -1340,7 +1396,8 @@ jobs:
       pull-requests: read
       issues: read
     runs-on: ${{ vars.GHWF_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    # 比 Claude 那一步的上限多 10 分钟，超时了后面的告警还发得出去。
+    timeout-minutes: 40
     env:
       REPO: ${{ github.repository }}
       BASE_BRANCH: ${{ inputs.base_branch }}
@@ -1611,6 +1668,8 @@ jobs:
         id: resolve
         if: steps.merge.outputs.conflicted != ''
         continue-on-error: true
+        # 用时间封顶，不设 --max-turns（理由同 claude-review）。
+        timeout-minutes: 30
         # 跟 claude-review 钉同一个提交（tests/claude-verdict.bats 盯着）。
         uses: anthropics/claude-code-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea # v1.0.241
         with:
@@ -1647,7 +1706,6 @@ jobs:
           claude_args: |
             --model ${{ inputs.claude_model }}
             --effort ${{ inputs.claude_effort }}
-            --max-turns 60
             --add-dir pr
             --tools "Read,Glob,Grep,Edit"
             --allowedTools "Read,Glob,Grep,Edit(pr/**)"

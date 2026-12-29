@@ -52,8 +52,8 @@ Claude 代审只读（Read/Glob/Grep），看不到任何密钥，结论必须�
 | `pr-guard: codex-silent head=H reason=R` | PAT（巡检 / iterate / 合并环节的 resolve-conflict） | Codex 这次不行（R = `quota` / `silent` / `timeout`），换 Claude（路径 G）。替代召唤时同一条评论还带 `codex-review-head: H`（和 `fix-round` 或 `pr-sweeper: kick`） |
 | `pr-guard: fallback head=H` | GITHUB_TOKEN | 旧标记，2026-10-16 起不再写（跟 codex-silent 说同一句话），读的地方照旧认 |
 | `codex-quota-state: hit=T until=U strikes=N` | PAT（巡检），gh-workflows 里主人开的一条 issue | Codex 审查额度：U 之前不问 Codex |
-| `claude-review-findings: H` | PAT | Claude 代审有意见（一条 COMMENT review） |
-| `claude-review-clean: H` | PAT | Claude 代审无意见，CI 绿就合 |
+| `claude-review-findings: H` | PAT | Claude 代审有意见（一条 COMMENT review）。审的时候 head 换了也照发，iterate 记成 `carried-findings` |
+| `claude-review-clean: H` | PAT | Claude 代审无意见，CI 绿就合。同一个 H 不再审第二遍；空闲 60 分钟还没合，巡检把它再发一次叫醒合并检查，最多补 2 次 |
 | `claude-judge-clean: head=H reviews=ID,…` | PAT（iterate 的 round-cap-judge） | 修满轮数后 Claude 判定这几条 review 里的意见都不拦合并，CI 绿就合；之后在 H 上新出的 review 照样拦 |
 | `claude-judge-fix: head=H` | PAT（iterate 的 round-cap-judge，一条 COMMENT review） | 修满轮数后 Claude 确认这几条是真 bug，接着修（第二阶段，最多到 `max_confirmed_fix_rounds` 轮） |
 | `claude-judge-fix-reviews: head=H reviews=ID,…` | 同上，和 `claude-judge-fix` 在同一条 review 里 | 这次判过的是哪几条 review；接着修的那一轮推上去后只关它们，判完之后才到的意见照旧开着 |
@@ -65,7 +65,7 @@ Claude 代审只读（Read/Glob/Grep），看不到任何密钥，结论必须�
 | `pr-guard: carried-findings-cleared review=ID head=H` | GITHUB_TOKEN（iterate，随 M7 一起发） | 处理过 review ID 的那一轮推上去了，关掉上面那条；主人的放行标记点了它的名也算关掉 |
 | `pr-guard: carried-reraise head=H reviews=A,B` | PAT（codex-approved-merge，和 `claude-review-findings: H` 在同一条 COMMENT review 里） | H 审查通过却被没修完的旧意见 A、B 拦着，请 iterate 开一轮把它们带上；同一批意见每个 head 只补一次，开着的意见里有没点过名的才再补 |
 
-告警原因 R：`ci` `unmergeable` `merge-refused` `merge-failed` `conflict` `conflict-stuck` `review-quota` `fix-quota` `auth` `pat-missing` `review-failed` `fix-failed` `no-fix` `verify-failed` `push-failed` `findings-carried` `carried-open` `round-cap` `retry-exhausted` `stalled` `unwatched` `codex-no-patch` `codex-no-env` `codex-patch-rejected` `codex-no-review`。额度类（`*-quota`）撞第二次只补一条带新恢复时间的静默标记，不再推送。
+告警原因 R：`ci` `unmergeable` `merge-refused` `merge-failed` `conflict` `conflict-stuck` `review-quota` `fix-quota` `auth` `pat-missing` `review-failed` `review-stuck`（Claude 在同一个 head 上两次没审成，不再重试，等 Codex） `fix-failed` `no-fix` `verify-failed` `push-failed` `findings-carried` `carried-open` `round-cap` `retry-exhausted` `stalled` `unwatched` `codex-no-patch` `codex-no-env` `codex-patch-rejected` `codex-no-review`。额度类（`*-quota`）撞第二次只补一条带新恢复时间的静默标记，不再推送。
 
 ### 修满轮数之后（2026-10-04）
 

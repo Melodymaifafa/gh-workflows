@@ -131,7 +131,7 @@ jobs:
         )
       )
     runs-on: ${{ vars.GHWF_RUNNER || 'ubuntu-latest' }}
-    # 默认 360 分钟太长。Claude 最多 80 轮；换人那条路还要等 Codex 云端回补丁
+    # 默认 360 分钟太长。Claude 那一步最多 40 分钟；换人那条路还要等 Codex 云端回补丁
     # （最多 15 分钟）和召唤复审的冷却（最多 6 分钟），所以留 60 分钟。
     timeout-minutes: 60
     # 修满轮数时交给 round-cap-judge 那个 job。
@@ -1987,6 +1987,13 @@ jobs:
               jq -r "$strip"' add // [] | .[] | "\n### \(.path | strip):\(.line // .original_line // "?")\n\n\(.body | strip)"'
           } >.review/findings.md
 
+          # 这个 head 上修过一次、验证没过：把那次的告警（私有仓库带没过的命令和输出末尾）一并交过去。
+          # 不带的话重修的人不知道上次错在哪，多半写出同一份改动、再被同一条验证挡下。
+          trusted_comments | jq -r --arg m "<!-- pr-guard: alert head=$H reason=verify-failed " "$strip"'
+            [.[] | .body // "" | select(contains($m))] | last // empty
+            | "\n# 上一次修复为什么没推上去\n\n这个提交已经自动修过一次，改动没通过验证、没有推上去，所以工作区里看不到它。这次别再犯同样的错。\n\n" + strip' \
+            >>.review/findings.md
+
           # 以前没修完的意见（carried_reviews open：开修前记了账、却没等到推上去就关掉的，或者到的
           # 时候 head 已经变了的）：这一轮一并交给修复的人，推上去之后推送那一步把它们关掉。
           # head 早就变了，复审不一定再报同一条 —— 不带上它就丢了。读不到、或者那条 review 不是
@@ -2325,6 +2332,8 @@ jobs:
         # 失败不立刻终止 job：Check the fix outcome 会先分清是 provider 侧
         # 失败还是业务失败，再决定换 Codex 上还是把 job 打红。
         continue-on-error: true
+        # 用时间封顶，不设 --max-turns：步数超了，action 会把改完的结果当失败丢掉。
+        timeout-minutes: 40
         with:
           path_to_claude_code_executable: ${{ steps.claude_cli.outputs.executable }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -2396,7 +2405,6 @@ jobs:
             --effort ${{ inputs.claude_effort }}
             --setting-sources user
             --strict-mcp-config
-            --max-turns 80
             --tools "Read,Glob,Grep,Edit,MultiEdit,Write"
             --allowedTools "Edit(./**)"
             --disallowedTools "Bash,Monitor,NotebookEdit,WebFetch,WebSearch,Task,Agent,Skill,Workflow,RunWorkflow,SendMessage,RemoteTrigger,PowerShell,CronCreate,AppifactRepl,self_hosted_runner_spawn_local,self_hosted_runner_requeue_session"
@@ -4218,7 +4226,8 @@ jobs:
       pull-requests: read
       issues: read
     runs-on: ${{ vars.GHWF_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    # 比 Claude 那一步的上限多 10 分钟：那一步超时了，发判决的步骤还跑得到。
+    timeout-minutes: 40
     # posted=true：这个 head 留下了判决（或者判决已经不需要了）。没有它，round-cap-park 兜底停车。
     outputs:
       posted: ${{ steps.post.outputs.posted }}
@@ -4406,6 +4415,7 @@ jobs:
       - name: Claude judges the leftover findings
         id: judge
         continue-on-error: true
+        timeout-minutes: 30
         uses: anthropics/claude-code-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea # v1.0.241
         with:
           path_to_claude_code_executable: ${{ steps.claude_cli.outputs.executable }}
@@ -4437,12 +4447,11 @@ jobs:
           # 用 Claude Code 2.1.300 实测，不是钉住的 action 自带的 2.1.289）。
           # 会跑命令、会派子代理的工具在 --disallowedTools 里再一个个点名禁掉（点名的那几样同修复员）：
           # 2.1.289 的 --tools 管不住开跑后才注册的内置工具，旧工具名也摸得到白名单外的工具（2.1.295 才修）。
-          # 步数超了，action 会把已经写完的结论整份丢掉（2026-12-28 LinearAgentTeam PR 97：代审用了 44 步，上限 30，
-          # 白花一次）。真正的上限是这个 job 的 timeout-minutes。
+          # 不设 --max-turns：步数超了，action 会把已经写完的结论整份丢掉（2026-12-28 LinearAgentTeam PR 97：
+          # 代审用了 44 步，上限 30，白花一次）。上限是这一步的 timeout-minutes。
           claude_args: |
             --model ${{ inputs.claude_model }}
             --effort ${{ inputs.claude_effort }}
-            --max-turns 80
             --add-dir pr
             --tools "Read,Glob,Grep"
             --allowedTools "Read,Glob,Grep"

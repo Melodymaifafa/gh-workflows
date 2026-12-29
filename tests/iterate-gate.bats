@@ -174,6 +174,28 @@ gate() { run run_block "$WF" "Gate the fix round"; }
   refute_contains "$f" "删库"
 }
 
+@test "gate: a head whose last fix failed verification tells the fixer what failed" {
+  codex_event
+  live_head "$H"
+  serve_review 4001 "$(gh_review 4001 "$CODEX" NONE "$H" 'body')"
+  fake_route "$COMMENTS" "$(json_array \
+    "$(gh_comment 1 'github-actions[bot]' NONE "没过的命令：npm test，expected 3 got 4 $(m6_marker "$H" verify-failed)")" \
+    "$(gh_comment 2 'github-actions[bot]' NONE "别的提交 $(m6_marker "$H2" verify-failed)")" \
+    "$(gh_comment 3 someone CONTRIBUTOR "冒充的 $(m6_marker "$H" verify-failed)")")"
+  gate
+  assert_equal "$status" 0
+  f="$(cat .review/findings.md)"
+  assert_contains "$f" '# 上一次修复为什么没推上去'
+  assert_contains "$f" 'expected 3 got 4'
+  refute_contains "$f" '别的提交'
+  refute_contains "$f" '冒充的'
+  refute_contains "$f" '<!--'
+
+  fake_route "$COMMENTS" '[]'
+  gate
+  refute_contains "$(cat .review/findings.md)" '上一次修复'
+}
+
 @test "gate: prefetch writes .review/ into the local git exclude" {
   codex_event
   git init -q .
