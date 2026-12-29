@@ -75,6 +75,28 @@ count_of() {
 
 # ---------- 审过：M3 / M4 ----------
 
+@test "a finished review GitHub refuses once is posted again" {
+  fake_route_fail -X POST repos/o/r/pulls/7/reviews 1 '{}' 1
+  fake_route -X POST repos/o/r/pulls/7/reviews '{}' 2
+  STRUCTURED_OUTPUT="$(verdict findings 要改 "$(finding P1 会丢数据)")"
+  export STRUCTURED_OUTPUT
+  run run_block "$WF" "$STEP"
+  assert_equal "$status" 0
+  assert_called 'gh api POST repos/o/r/pulls/7/reviews' 2
+  refute_called 'reason=review-failed'
+}
+
+@test "a finished review refused three times is kept in the run summary, and told" {
+  fake_route_fail -X POST repos/o/r/pulls/7/reviews 1
+  STRUCTURED_OUTPUT="$(verdict findings 要改 "$(finding P1 会丢数据)")"
+  export STRUCTURED_OUTPUT
+  run run_block "$WF" "$STEP"
+  assert_equal "$status" 1
+  assert_called 'gh api POST repos/o/r/pulls/7/reviews' 3
+  assert_called 'reason=review-failed until=-' 1
+  assert_contains "$(cat "$GITHUB_STEP_SUMMARY")" '会丢数据'
+}
+
 @test "findings post one M3 COMMENT review on exact H with the PAT" {
   export STRUCTURED_OUTPUT="$(structured_from exec-success-structured.json)"
   run run_block "$WF" "$STEP"

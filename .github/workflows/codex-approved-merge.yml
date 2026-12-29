@@ -1256,6 +1256,20 @@ jobs:
             exit 0
           fi
 
+          # 审完的结果发不出去就等于白审：GitHub 一时出错就再发，共 3 次。还不行，正文留在运行摘要里，
+          # 按 review-failed 告警，巡检会再交给 Claude 一次。
+          post() {
+            local n
+            for n in 1 2 3; do
+              gh api "$1" --input - <<<"$2" >/dev/null && return 0
+              [ "$n" = 3 ] || sleep 20
+            done
+            jq -r .body <<<"$2" >>"$GITHUB_STEP_SUMMARY"
+            alert_once "$HEAD_SHA" review-failed \
+              "Claude 审完了，但结果 3 次都没发到 PR 上，正文在这次运行的摘要里；巡检稍后会自动重试。"
+            return 1
+          }
+
           if [ "$reviewed" = true ]; then
             # 清洗 Claude 写的每一段文字（defang）：先删控制字符和格式字符（NUL、回车、零宽、双向控制、
             # 软连字符这一类，制表符和换行留着），再去掉 HTML 注释符号（防伪造标记）、打码令牌、拆开
@@ -1291,9 +1305,10 @@ jobs:
               )"
               # 发之前最后一道（见 only_own_markers）：只许有末尾那一个标记，不发就红着停下。
               only_own_markers 1 'the Claude findings review' "$body" || exit 1
-              jq -n --arg head "$HEAD_SHA" --arg body "$body" \
-                '{commit_id: $head, event: "COMMENT", body: $body}' |
-                gh api "repos/$REPO/pulls/$PR_NUMBER/reviews" --input - >/dev/null
+              post "repos/$REPO/pulls/$PR_NUMBER/reviews" "$(
+                jq -n --arg head "$HEAD_SHA" --arg body "$body" \
+                  '{commit_id: $head, event: "COMMENT", body: $body}'
+              )" || exit 1
               echo "::notice::Posted Claude findings for $HEAD_SHA"
             else
               body="$(
@@ -1307,7 +1322,7 @@ jobs:
                 ' <<<"$STRUCTURED_OUTPUT"
               )"
               only_own_markers 1 'the Claude clean result' "$body" || exit 1
-              gh api "repos/$REPO/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null
+              post "repos/$REPO/issues/$PR_NUMBER/comments" "$(jq -n --arg body "$body" '{body: $body}')" || exit 1
               echo "::notice::Posted Claude clean result for $HEAD_SHA"
             fi
             exit 0
