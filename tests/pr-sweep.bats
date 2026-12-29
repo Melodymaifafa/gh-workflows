@@ -428,6 +428,83 @@ m8_comment() { # m8_comment <id> <reviews> <分钟前> [login] [assoc]
   refute_contains "$body" 'claude-judge-clean'
 }
 
+# claude_clean_comment <id> <分钟前> [head]：Claude 代审没意见的结论（路径 D）。
+claude_clean_comment() { owner_comment "$1" "代审通过。"$'\n\n'"<!-- claude-review-clean: ${3:-$H} -->" "$2"; }
+
+@test "a head Claude found clean is never reviewed again: the same marker wakes the merge check after 60 idle minutes" {
+  one_pr clean 59
+  comments "$(kick_comment 1 90)" "$(claude_clean_comment 900 59)"
+  sweep
+  refute_writes
+  one_pr clean 61
+  comments "$(kick_comment 1 90)" "$(claude_clean_comment 900 61)"
+  sweep
+  assert_called "gh api POST repos/$R/issues/7/comments" 1
+  body="$(fake_last_body "gh api POST repos/$R/issues/7/comments")"
+  assert_contains "$body" 'Claude 代审没意见，但还没合上'
+  assert_equal "${body##*$'\n'}" "<!-- claude-review-clean: $H -->"
+  refute_contains "$body" '@codex'
+}
+
+@test "two more wake-ups after Claude's clean result: one stalled alert" {
+  one_pr clean 61
+  comments "$(claude_clean_comment 900 300)" "$(claude_clean_comment 901 200)" "$(claude_clean_comment 902 100)"
+  sweep
+  assert_called "gh api POST repos/$R/issues/7/comments" 1
+  body="$(fake_last_body "gh api POST repos/$R/issues/7/comments")"
+  assert_contains "$body" '合并检查跑了 3 次都没合上'
+  assert_contains "$body" "reason=stalled"
+}
+
+@test "Claude's clean result counts only from the owner, for this head, and without open findings" {
+  one_pr clean 200
+  comments "$(gh_comment 900 'github-actions[bot]' NONE "<!-- claude-review-clean: $H -->" "$(ago 100)")"
+  sweep
+  assert_equal "$(fake_last_body "gh api POST repos/$R/issues/7/comments")" "$KICK_BODY"
+  : >"$FAKE_LOG"
+  comments "$(claude_clean_comment 900 100 "$OTHER")"
+  sweep
+  assert_equal "$(fake_last_body "gh api POST repos/$R/issues/7/comments")" "$KICK_BODY"
+  : >"$FAKE_LOG"
+  comments "$(claude_clean_comment 900 200)"
+  reviews "$(codex_findings 222 "$H" 100)"
+  sweep
+  assert_contains "$(fake_last_body "gh api POST")" "<!-- fix-retry: head=$H review=222 -->"
+}
+
+@test "Claude failed twice on a head: no third hand-over, one alert, and Codex is asked once it has quota" {
+  silent_comment() { owner_comment "$1" "🤖 …"$'\n\n'"<!-- codex-review-head: $H -->"$'\n'"<!-- pr-sweeper: kick -->"$'\n'"<!-- pr-guard: codex-silent head=$H reason=quota -->" "$2"; }
+  one_pr clean 61
+  quota_state "$((NOW_EPOCH - 600))" "$((NOW_EPOCH + 3600))" 1
+  # 第一次没审成：还可以再交一次。
+  comments "$(silent_comment 1 200)" "$(alert_comment 2 review-failed - 190)"
+  sweep
+  assert_contains "$(fake_last_body "gh api POST repos/$R/issues/7/comments")" "codex-silent head=$H reason=quota"
+  # 第二次也没留下结论。
+  : >"$FAKE_LOG"
+  comments "$(silent_comment 1 200)" "$(alert_comment 2 review-failed - 190)" "$(silent_comment 3 100)"
+  sweep
+  assert_called "gh api POST repos/$R/issues/7/comments" 1
+  assert_contains "$(fake_last_body "gh api POST repos/$R/issues/7/comments")" "reason=review-stuck"
+  : >"$FAKE_LOG"
+  comments "$(silent_comment 1 200)" "$(alert_comment 2 review-failed - 190)" "$(silent_comment 3 100)" "$(alert_comment 4 review-stuck - 70)"
+  sweep
+  refute_called "gh api POST repos/$R/issues/7/comments"
+  # Codex 有额度了：请 Codex。
+  quota_state
+  sweep
+  assert_equal "$(fake_last_body "gh api POST repos/$R/issues/7/comments")" "$KICK_BODY"
+}
+
+@test "a hand-over that ran into Claude's quota is not a failed review" {
+  one_pr clean 61
+  quota_state "$((NOW_EPOCH - 600))" "$((NOW_EPOCH + 3600))" 1
+  comments "$(owner_comment 1 "<!-- pr-guard: codex-silent head=$H reason=quota -->" 300)" "$(alert_comment 2 review-failed - 290)" \
+    "$(owner_comment 3 "<!-- pr-guard: codex-silent head=$H reason=quota -->" 200)" "$(alert_comment 4 review-quota "$((NOW_EPOCH - 60))" 190)"
+  sweep
+  assert_contains "$(fake_last_body "gh api POST repos/$R/issues/7/comments")" "codex-silent head=$H reason=quota"
+}
+
 @test "an M8 not written by the owner neither exempts findings nor re-requests a merge check" {
   for who in 'claude[bot]:NONE' 'github-actions[bot]:NONE'; do
     setup_fake_env

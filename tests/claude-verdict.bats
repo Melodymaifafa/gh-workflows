@@ -316,6 +316,68 @@ $(m6_marker "$H" review-quota 1787400000)")")"
   refute_called curl
 }
 
+@test "a P1 found on the old head is still posted, bound to the head Claude reviewed" {
+  fake_route repos/o/r/pulls/7 "{\"head\":{\"sha\":\"$OTHER\"}}"
+  export STRUCTURED_OUTPUT="$(verdict findings '有问题' "$(finding P1)")"
+  run run_block "$WF" "$STEP"
+  assert_equal "$status" 0
+  assert_called 'gh api POST repos/o/r/pulls/7/reviews' 1
+  assert_called "\"commit_id\":\"$H\",\"event\":\"COMMENT\""
+  assert_equal "$(m3_post | tail -n 1)" "<!-- claude-review-findings: $H -->"
+}
+
+@test "a P1 is posted even when Codex reviewed H meanwhile" {
+  fake_route "$REVIEWS" "$(json_array \
+    "$(gh_review 9 'chatgpt-codex-connector[bot]' NONE "$H" 'late Codex findings')")"
+  export STRUCTURED_OUTPUT="$(verdict findings '有问题' "$(finding P1)")"
+  run run_block "$WF" "$STEP"
+  assert_equal "$status" 0
+  assert_called 'gh api POST repos/o/r/pulls/7/reviews' 1
+}
+
+@test "a closed PR drops the result, findings included" {
+  fake_route repos/o/r/pulls/7 "{\"state\":\"closed\",\"head\":{\"sha\":\"$H\"}}"
+  export STRUCTURED_OUTPUT="$(verdict findings '有问题' "$(finding P1)")"
+  run run_block "$WF" "$STEP"
+  assert_equal "$status" 0
+  refute_called 'gh api POST'
+}
+
+# ---------- 审过的 head 不再审 ----------
+
+already() { : >"$GITHUB_OUTPUT"; run run_block "$WF" 'Skip a head Claude already reviewed'; assert_equal "$status" 0; }
+
+@test "a head with a Claude result from the owner is skipped, clean or findings" {
+  fake_route "$COMMENTS" "$(json_array "$(gh_comment 1 Melodymaifafa OWNER "x <!-- claude-review-clean: $H -->")")"
+  already
+  assert_equal "$(step_output done)" true
+  fake_route "$COMMENTS" '[]'
+  fake_route "$REVIEWS" "$(json_array "$(gh_review 9 Melodymaifafa OWNER "$H" "x <!-- claude-review-findings: $H -->")")"
+  already
+  assert_equal "$(step_output done)" true
+}
+
+@test "no result, one for another head, or one the owner did not write: the head is reviewed" {
+  already
+  assert_equal "$(step_output done)" false
+  fake_route "$COMMENTS" "$(json_array "$(gh_comment 1 Melodymaifafa OWNER "x <!-- claude-review-clean: $OTHER -->")" \
+    "$(gh_comment 2 'claude[bot]' NONE "x <!-- claude-review-clean: $H -->")")"
+  fake_route "$REVIEWS" "$(json_array "$(gh_review 9 someone CONTRIBUTOR "$H" "x <!-- claude-review-findings: $H -->")")"
+  already
+  assert_equal "$(step_output done)" false
+}
+
+@test "every step after the skip check waits for it, and the verdict step does not run without a review" {
+  job="$(awk '/^  claude-review:/{on=1} /^  resolve-conflict:/{exit} on' "$REPO_ROOT/$WF")"
+  steps="$(grep -cE '^      - (name|uses):' <<<"$job")"
+  assert_equal "$(grep -cE "^        if: .*steps\.already\.outputs\.done != 'true'" <<<"$job")" "$((steps - 1))"
+}
+
+@test "no Claude step in either workflow has a turn limit: past it the action throws a finished answer away" {
+  run grep -nE '^[[:space:]]*--max-turns' "$REPO_ROOT/$WF" "$REPO_ROOT/.github/workflows/claude-codex-iterate.yml"
+  assert_equal "$output" ''
+}
+
 @test "a Codex review on H drops the Claude result" {
   fake_route "$REVIEWS" "$(json_array \
     "$(gh_review 9 'chatgpt-codex-connector[bot]' NONE "$H" 'late Codex findings')")"
@@ -523,10 +585,13 @@ $markers" 'src/`x`.sh' 5)" \
 @test "claude-review job is locked down as the spec requires" {
   job="$(awk '/^  claude-review:/{on=1} /^  resolve-conflict:/{exit} on' "$REPO_ROOT/$WF")"
   assert_contains "$job" "if: needs.watch-and-merge.outputs.fallback == 'true' && github.event.sender.type == 'User'"
-  assert_contains "$job" 'group: claude-fallback-review-${{ github.event.pull_request.number || github.event.issue.number }}'
-  assert_contains "$job" 'cancel-in-progress: true'
+  assert_contains "$job" 'group: claude-fallback-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ needs.watch-and-merge.outputs.head }}'
+  # 审到一半不取消：取消了，花掉的额度什么都没留下。
+  assert_contains "$job" 'cancel-in-progress: false'
   assert_contains "$job" $'permissions:\n      contents: read\n      pull-requests: read\n      issues: read\n'
-  assert_contains "$job" 'timeout-minutes: 20'
+  # Claude 那一步先超时，job 还剩时间发结论。
+  assert_contains "$job" $'\n    timeout-minutes: 40\n'
+  assert_equal "$(step_key "$WF" 'Claude review' timeout-minutes)" 30
   assert_equal "$(count_of "$job" 'persist-credentials: false')" 2
   assert_contains "$job" 'uses: anthropics/claude-code-action@cab360f6565aa35a51d6ce9e43f1f4287c0a32ea'
   assert_contains "$job" 'continue-on-error: true'
@@ -537,7 +602,6 @@ $markers" 'src/`x`.sh' 5)" \
   for rule in '//proc/**' '//sys/**' '//etc/**' '//home/runner/work/_temp/**' '~/.claude/**' '//**/.git' '//**/.git/**'; do
     assert_contains "$job" "\"Read($rule)\""
   done
-  assert_contains "$job" '--max-turns 80'
   assert_contains "$job" '--add-dir pr'
   # 工具按白名单给，会跑命令的一样都没有；会跑命令、会派子代理的工具另外再点名禁一次
   # （钉住的 2.1.289 里 --tools 管不住开跑后才注册的内置工具和旧工具名）。

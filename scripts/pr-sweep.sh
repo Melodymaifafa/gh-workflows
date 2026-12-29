@@ -21,6 +21,7 @@
 #                          retry-exhausted，停。修满轮数后 Claude 判过可合（M8）点名的 review 不算意见。
 #   4b. 有 M8 还没合     → 多半是当时 CI 还没绿：空闲 ≥ 60 分钟就把同一个 M8 再发一次，让合并检查重跑；
 #                          每个 head 最多补 2 次，之后告警一次 stalled，停。
+#   4c. Claude 代审没意见还没合 → 同 4b，把同一个 claude-review-clean 再发一次。不重审：代码没变，再审只是再花一次额度。
 #   6. 替合并工作流盯 Codex（它不再开着 runner 等，等的每一分钟都计费）：
 #      a. 修复那轮推了 head（有 M7）还没召唤 → 离上一条 review 满 6 分钟就召唤（M1，带 fix-round）。
 #      b. 最近一次召唤之后 Codex 点了 👍    → 留 codex-thumbs 标记叫醒合并检查（路径 F），每次召唤一条；
@@ -31,6 +32,8 @@
 #                                             H 上已有 Codex 的 clean 评论（它自己叫醒过路径 C）就算叫过一次。不再重审。
 #      c. Codex 没接这次召唤                → 额度用完马上、5 分钟没任何回应、或 20 分钟 head 上没结论（审它的 clean 评论 / review）时，
 #                                             留 codex-silent 标记让合并检查换 Claude 代审（路径 G），每次召唤一条。
+#                                             Claude 在 H 上两次都没审成（不是额度问题）就不再交给它：告警一次
+#                                             review-stuck，等 Codex 有额度了由规则 5 接着请。
 #      e. 摘要显示 Codex 正在审 H           → 等它，不重审；20 分钟还在审就当卡住，交给规则 5。
 #                                             代码审查审完、安全审查还在审 H 也算正在审。
 #      带 M7 的 head（本流水线自己推的）上被 GitHub 扣住等批准的 CI，顺手批掉。
@@ -197,7 +200,16 @@ $pr[0] as $p | $cs[0] as $c | $rs[0] as $r | ($now | tonumber) as $now
     ($sum.at // 0),
     ([$tc[] | select(has("<!-- pr-guard: codex-summary head=" + $h + " "))] | length),
     # H 上有 Codex 的 clean 评论：那条评论自己叫醒过合并检查的路径 C。
-    (if any($c[]; .user.login == $codex and has("find any major issues") and reviewed_h) then 1 else 0 end)
+    (if any($c[]; .user.login == $codex and has("find any major issues") and reviewed_h) then 1 else 0 end),
+    # Claude 代审没意见的结论发过几次。只认主人写的，同合并检查的路径 D。
+    ([$c[] | select(.author_association == "OWNER" and has("<!-- claude-review-clean: " + $h + " -->"))] | length),
+    # Claude 在 H 上没审成（review-failed 每个 head 只记一次）之后，又交给它几次；那之后撞额度的不算。
+    (([$alerts[] | select(.r == "review-failed") | .at] | min // null) as $failed_at
+      | if $failed_at == null then 0 else
+          ([$tc[] | select((.created_at | ts) > $failed_at
+              and (has("<!-- pr-guard: fallback head=" + $h + " ") or has("<!-- pr-guard: codex-silent head=" + $h + " ")))] | length)
+          - ([$alerts[] | select(.r == "review-quota" and .at > $failed_at)] | length)
+        end)
   ] | @tsv
 '
 
@@ -424,21 +436,21 @@ summon_fix_round() {
   summary "- summoned Codex for fix round $1 $who$hs"
 }
 
-# wake_merge <Codex 怎么表示的> <标记> <这个信号已叫醒过几次>：Codex 审过没意见，但没有叫得醒合并检查的事件
-# （👍 没有 reaction 事件；审查摘要是原地改的评论，调用桩只接新评论）。留路径 F / H 的标记叫醒它，信号由它再核。
+# wake_merge <谁审过没意见> <标记> <这个信号已叫醒过几次>：审过没意见，但没有叫得醒合并检查的事件
+# （Codex 的 👍 没有 reaction 事件；审查摘要是原地改的评论，调用桩只接新评论）。留路径 F / H 的标记叫醒它，信号由它再核。
 # 叫醒的那次没合上（CI 红了又在同一个 head 上重跑绿了、当时还没跑完、一时合不了）：调用桩不接 CI 跑完的事件，
 # 同一个 head 上再没有什么会叫醒合并检查。所以同 4b，空闲 60 分钟再叫，最多补 2 次，之后告警一次 stalled。
 # CI 还红着的那种在规则 2 就停车了，到不了这里。
 wake_merge() {
   local how="$1" marker="$2" times="$3" msg
   if [ "$times" = 0 ]; then
-    msg="🤖 巡检：Codex 审过没意见（${how}），请合并检查跑一次。"
+    msg="🤖 巡检：${how}，请合并检查跑一次。"
   elif [ "$idle" -lt 3600 ]; then
     echo "  等合并检查"; return 0
   elif [ "$times" -le "$max_merge_rekicks" ]; then
-    msg="🤖 巡检：Codex 审过没意见（${how}），但还没合上（多半是当时 CI 还没绿），再请合并检查跑一次。"
+    msg="🤖 巡检：${how}，但还没合上（多半是当时 CI 还没绿），再请合并检查跑一次。"
   else
-    alert_once stalled - "🤖 巡检：Codex 审过没意见（${how}），但合并检查跑了 $times 次都没合上，请打开 PR 看看卡在哪。"
+    alert_once stalled - "🤖 巡检：${how}，但合并检查跑了 $times 次都没合上，请打开 PR 看看卡在哪。"
     return 0
   fi
   if [ "$MODE" = dry ]; then summary "- would wake the merge check $who$hs"; return 0; fi
@@ -453,6 +465,10 @@ wake_merge() {
 hand_to_claude() {
   local reason="$1" msg body line qi qh qu qs
   shift
+  if [ "$claude_retried" -gt 0 ]; then
+    alert_once review-stuck - "🤖 巡检：Claude 代审在这个提交上两次都没跑成，不再重试，等 Codex 有额度了接着审。急的话去看 Actions 日志。"
+    return 0
+  fi
   case "$reason" in
     quota)
       read -r qi qh qu qs <"$quota_file"
@@ -509,7 +525,7 @@ read_facts() {
   IFS=$'\t' read -r idle referenced findings target retries kicks last_kick stalled_at alerts \
     until_active until_passed fix_reason state merged total_retries judged judged_reviews \
     summon_id summon_at m7_round last_review_at codex_comments codex_quota codex_reviews handed woken codex_concluded \
-    quota_seen codex_ok_seen summary_id summary_status summary_at summary_woken receipt_h <"$dir/facts"
+    quota_seen codex_ok_seen summary_id summary_status summary_at summary_woken receipt_h claude_clean claude_retried <"$dir/facts"
 }
 
 # fetch_pr <owner/名> <N>：读 PR、评论、review 存进 $dir，算好事实行；召唤过就连 Codex 的 👍 / 👀 一起读，
@@ -550,7 +566,7 @@ sweep_pr() {
 
   local idle referenced findings target retries kicks last_kick stalled_at until_active until_passed fix_reason state merged total_retries judged judged_reviews
   local summon_id summon_at m7_round last_review_at codex_comments codex_quota codex_reviews handed woken codex_concluded thumbs eyes
-  local quota_seen codex_ok_seen summary_id summary_status summary_at summary_woken receipt_h
+  local quota_seen codex_ok_seen summary_id summary_status summary_at summary_woken receipt_h claude_clean claude_retried
   read_facts
   # CI 红停车、已叫过人（规则 2 的 ci-stale）：等人处理，每轮不再记一遍。
   case ",$alerts," in *,ci-stale,*) [ "$state" != unstable ] || return 0 ;; esac
@@ -644,6 +660,12 @@ sweep_pr() {
     return 0
   fi
 
+  # 4c. Claude 代审没意见还没合上：再请合并检查跑一次，不重审。结论评论自己叫醒过一次。
+  if [ "$claude_clean" -gt 0 ]; then
+    wake_merge "Claude 代审没意见" "<!-- claude-review-clean: $H -->" "$claude_clean"
+    return 0
+  fi
+
   # 6a. 修复那一轮推了 head、还没召唤：iterate 不再在 runner 上等 6 分钟冷却，冷却过了由这里召唤。
   #     Codex 额度没恢复就不召唤、不等冷却，直接请 Claude 审（带上 fix-round，轮数照样累加）。
   if [ "$summon_at" = 0 ] && [ "$m7_round" -gt 0 ]; then
@@ -663,7 +685,7 @@ sweep_pr() {
   if [ "$summon_at" -gt 0 ] && [ -f "$dir/reactions" ]; then
     read -r thumbs eyes <"$dir/reactions"
     if [ "$thumbs" = 1 ]; then
-      wake_merge "点了 👍" "<!-- pr-guard: codex-thumbs head=$H summon=$summon_id -->" "$woken"
+      wake_merge "Codex 审过没意见（点了 👍）" "<!-- pr-guard: codex-thumbs head=$H summon=$summon_id -->" "$woken"
       return 0
     fi
   fi
@@ -672,13 +694,14 @@ sweep_pr() {
   #     有意见的话 review 可能还在发，下一轮规则 4 会接住。H 上的 clean 评论自己叫醒过路径 C，算叫过一次。
   if [ "$summary_status" = clean ]; then
     [ $((now - summary_at)) -ge 120 ] || { echo "  Codex 刚审完，等它把结果发完"; return 0; }
-    wake_merge "审查摘要显示审完了" "<!-- pr-guard: codex-summary head=$H comment=$summary_id -->" \
+    wake_merge "Codex 审过没意见（审查摘要显示审完了）" "<!-- pr-guard: codex-summary head=$H comment=$summary_id -->" \
       $((summary_woken + receipt_h))
     return 0
   fi
 
   # 6c. Codex 没接这次召唤（读不到 reaction 就不走，理由同 6b）。
-  if [ "$summon_at" -gt 0 ] && [ -f "$dir/reactions" ] && [ "$handed" = 0 ] && [ "$codex_concluded" = 0 ]; then
+  if [ "$summon_at" -gt 0 ] && [ -f "$dir/reactions" ] && [ "$handed" = 0 ] && [ "$codex_concluded" = 0 ] &&
+    [ "$claude_retried" -le 0 ]; then
     local waited=$((now - summon_at))
     if [ "$codex_quota" = 1 ]; then
       hand_to_claude quota; return 0
