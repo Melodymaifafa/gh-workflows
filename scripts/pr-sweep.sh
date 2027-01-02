@@ -30,14 +30,15 @@
 #      d. Codex 审查摘要显示 H 审完、没意见 → 审完满 2 分钟就留 codex-summary 标记叫醒合并检查（路径 H），补叫同 b。
 #                                             打开 PR 时的自动审查审完没意见只改这条摘要，不发 clean 评论、不点 👍。
 #                                             H 上已有 Codex 的 clean 评论（它自己叫醒过路径 C）就算叫过一次。不再重审。
-#      c. Codex 没接这次召唤                → 额度用完马上、5 分钟没任何回应、或 20 分钟 head 上没结论（审它的 clean 评论 / review）时，
+#      c. Codex 没接这次召唤                → 额度用完或摘要显示没审成（failed）马上、5 分钟没任何回应、或 20 分钟 head 上没结论（审它的 clean 评论 / review）时，
 #                                             留 codex-silent 标记让合并检查换 Claude 代审（路径 G），每次召唤一条。
 #                                             Claude 在 H 上两次都没审成（不是额度问题）就不再交给它：告警一次
 #                                             review-stuck，等 Codex 有额度了由规则 5 接着请。
 #      e. 摘要显示 Codex 正在审 H           → 等它，不重审；20 分钟还在审就当卡住，交给规则 5。
 #                                             代码审查审完、安全审查还在审 H 也算正在审。
 #      带 M7 的 head（本流水线自己推的）上被 GitHub 扣住等批准的 CI，顺手批掉。
-#   5. 其余              → 没人碰过且空闲 ≥ 10 分钟、或空闲 ≥ 60 分钟时重新请求审查（M1 + 巡检标记）；
+#   5. 其余              → 没人碰过且空闲 ≥ 10 分钟（摘要显示 Codex 没审成 H 就不等）、或空闲 ≥ 60 分钟时
+#                          重新请求审查（M1 + 巡检标记）；
 #                          每个 head 最多 3 次、间隔 ≥ 60 分钟；然后告警一次 stalled；然后 7 天内每天一次。
 #
 # Codex 额度（全局，所有仓库共用一个 ChatGPT 账号）：任何 PR 上 Codex 回了「额度用完」就记下来，
@@ -118,7 +119,9 @@ def summary_clean: .code_review.status == "completed" and summary_on_h
 # 正在审 H：H 上有一项审查（代码审查或安全审查）开了还没审完。代码审查审完、安全审查还在跑也算，
 # 不然会落到「其他」，空闲够了就再喊一遍 @codex review（Codex 2026-10-19 的 P2）。
 def summary_running: any((.code_review, .security_review) | select(type == "object");
-    .status != null and .status != "completed" and sha_on_h);
+    .status != null and .status != "completed" and .status != "failed" and sha_on_h);
+# 没审成 H（额度用完、Codex 自己出错）：不会再有结论，不用等。
+def summary_failed: any((.code_review, .security_review) | select(type == "object"); .status == "failed" and sha_on_h);
 $pr[0] as $p | $cs[0] as $c | $rs[0] as $r | ($now | tonumber) as $now
 | ($c | map(select(trusted))) as $tc
 | ($r | map(select(trusted))) as $tr
@@ -153,6 +156,7 @@ $pr[0] as $p | $cs[0] as $c | $rs[0] as $r | ($now | tonumber) as $now
 | ([$c[] | {id, at: (.updated_at // .created_at | ts), st: summary_state}] | max_by(.at)) as $sum
 | ($sum | if . == null then "none" elif (.st | summary_clean) then "clean"
     elif (.st | summary_running) then "running"
+    elif (.st | summary_failed) then "failed"
     else "other" end) as $sum_status
 | [ $now - $last,
     (if any($tc[]; has("<!-- codex-review-head: " + $h + " -->")
@@ -476,6 +480,8 @@ hand_to_claude() {
       [ "$now" -ge "$qu" ] || msg+="北京时间 $(beijing "$qu") 之后再试 Codex。"
       ;;
     silent) msg="🤖 Codex 5 分钟没回应，这次请 Claude 审。" ;;
+    # 合并检查只认 quota / silent / timeout，标记照写 silent。
+    failed) msg="🤖 Codex 没审成，这次请 Claude 审。" reason=silent ;;
     *) msg="🤖 Codex 20 分钟没出结论，这次请 Claude 审。" ;;
   esac
   if [ "$MODE" = dry ]; then summary "- would hand $who$hs to Claude ($reason)"; return 0; fi
@@ -705,6 +711,8 @@ sweep_pr() {
     local waited=$((now - summon_at))
     if [ "$codex_quota" = 1 ]; then
       hand_to_claude quota; return 0
+    elif [ "$summary_status" = failed ] && [ "$summary_at" -ge "$summon_at" ]; then
+      hand_to_claude failed; return 0
     elif [ "$codex_comments" = 0 ] && [ "$codex_reviews" = 0 ] && [ "$eyes" = 0 ] && [ "$waited" -ge 300 ]; then
       hand_to_claude silent; return 0
     # Codex 审的过程中会先发（再改）一条状态评论，上一个 head 的 review / clean 评论也可能晚于召唤才到，
@@ -719,8 +727,9 @@ sweep_pr() {
     echo "  Codex 正在审"; return 0
   fi
 
-  # 5. 没意见也没合：重新请求审查。没人碰过的 head 10 分钟就叫（打开 PR 时不再有 runner 等 Codex 的 👍）。
-  if ! { [ "$referenced" = 0 ] && [ "$idle" -ge 600 ]; } && [ "$idle" -lt 3600 ]; then
+  # 5. 没意见也没合：重新请求审查。没人碰过的 head 10 分钟就叫（打开 PR 时不再有 runner 等 Codex 的 👍）；
+  #    Codex 已经说没审成就马上叫，额度用完时 kick 直接请 Claude。
+  if ! { [ "$referenced" = 0 ] && { [ "$idle" -ge 600 ] || [ "$summary_status" = failed ]; }; } && [ "$idle" -lt 3600 ]; then
     echo "  还不够空闲"; return 0
   fi
   local since_kick=$((now - last_kick))
