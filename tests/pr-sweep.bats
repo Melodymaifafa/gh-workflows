@@ -923,6 +923,54 @@ security_running() {
   assert_equal "$(fake_last_body "gh api POST repos/$R/issues/7/comments")" "$KICK_BODY"
 }
 
+# stdin 里的摘要评论：改成 Codex 没审成（LinearAgentTeam PR #130 的真数据：额度用完时 status 是 failed，
+# has_any_findings 却是 true）。
+review_failed() {
+  jq '.body |= (sub("\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":\"running\"";
+    "\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"failed\""))'
+}
+
+@test "a summary Failed on H is not waited for: out of quota the head goes to Claude at once, once" {
+  one_pr clean 1
+  comments "$(codex_summary summary-running 1 | review_failed)" "$(codex_quota_at 1)"
+  sweep
+  assert_equal "$status" 0
+  assert_called "gh api POST repos/$R/issues/7/comments" 1
+  body="$(fake_last_body "gh api POST repos/$R/issues/7/comments")"
+  assert_contains "$body" "<!-- pr-guard: codex-silent head=$H reason=quota -->"
+  refute_contains "$body" '@codex'
+  : >"$FAKE_LOG"
+  comments "$(codex_summary summary-running 2 | review_failed)" "$(codex_quota_at 2)" "$(owner_comment 11 "$body" 1)"
+  no_reactions
+  sweep
+  refute_called "gh api POST repos/$R/issues/7/comments"
+}
+
+@test "a summary Failed on H with quota left asks Codex again at once; on an older commit it still waits" {
+  one_pr clean 1
+  comments "$(codex_summary summary-running 1 "$OTHER" | review_failed)"
+  sweep
+  refute_writes
+  comments "$(codex_summary summary-running 1 | review_failed)"
+  sweep
+  assert_called "gh api POST repos/$R/issues/7/comments" 1
+  assert_equal "$(fake_last_body "gh api POST repos/$R/issues/7/comments")" "$KICK_BODY"
+}
+
+@test "a summoned Codex whose summary then shows Failed hands the head to Claude; a failure before the summon does not count" {
+  one_pr clean 1
+  comments "$(summoned 2)" "$(codex_summary summary-running 3 | review_failed)"
+  no_reactions
+  sweep
+  refute_called "gh api POST repos/$R/issues/7/comments"
+  comments "$(summoned 2)" "$(codex_summary summary-running 1 | review_failed)"
+  sweep
+  assert_called "gh api POST repos/$R/issues/7/comments" 1
+  body="$(fake_last_body "gh api POST repos/$R/issues/7/comments")"
+  assert_contains "$body" "Codex 没审成"
+  assert_contains "$body" "<!-- pr-guard: codex-silent head=$H reason=silent -->"
+}
+
 @test "a summary whose code review Completed on H but security review is still Running on H holds the kick" {
   one_pr clean 14
   comments "$(codex_summary summary-completed 13 | security_running)"
